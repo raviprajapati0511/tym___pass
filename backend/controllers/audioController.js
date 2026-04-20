@@ -1,73 +1,94 @@
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 const Visit = require('../models/Visit');
-const User = require('../models/User');
 const ragService = require('../utils/ragService');
 
-// 1. Initialize Gemini (Synchronous)
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+
+const AUDIO_MODELS = ['gemini-2.0-flash', 'gemini-2.0-flash-lite', 'gemini-2.5-flash'];
+
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+const getRetryDelay = (err) => {
+  const retryInfo = err.errorDetails?.find(d => d['@type']?.includes('RetryInfo'));
+  if (!retryInfo?.retryDelay) return null;
+  return parseInt(retryInfo.retryDelay) * 1000;
+};
+
+const generateWithFallback = async (models, buildRequest) => {
+  let lastErr;
+  for (let m = 0; m < models.length; m++) {
+    const model = genAI.getGenerativeModel({ model: models[m] });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await model.generateContent(buildRequest());
+      } catch (err) {
+        lastErr = err;
+        if (err.status === 503 && attempt < 2) {
+          await sleep(2000 * (attempt + 1));
+          continue;
+        }
+        if (err.status === 429 || err.status === 404) break; // quota or deprecated — try next model
+        throw err;
+      }
+    }
+  }
+  throw lastErr;
+};
 
 exports.processAudio = async (req, res) => {
   try {
-    // Check if file exists in memory
-    if (!req.file) return res.status(400).json({ error: "No audio data received" });
+    if (!req.file) return res.status(400).json({ error: 'No audio data received' });
 
-    console.log("🎤 Audio buffer received. Initializing Gemini 3.1 Flash...");
-
-    // 2. Setup the model
-    const model = genAI.getGenerativeModel({ 
-      model: "gemini-1.5-flash", // Use 1.5-flash or 2.0-flash-lite for stability
-      generationConfig: { responseMimeType: "application/json" }
-    });
-
-    // 3. Prepare the audio part from Buffer (Memory Storage)
     const audioPart = {
       inlineData: {
-        data: req.file.buffer.toString("base64"),
-        mimeType: req.file.mimetype || "audio/webm"
+        data: req.file.buffer.toString('base64'),
+        mimeType: req.file.mimetype || 'audio/webm'
       }
     };
 
     const prompt = `
-      You are a medical AI. Analyze this audio transcript (English/Hindi/Marathi).
-      Extract data into this JSON:
+      You are a medical AI. Analyze this audio (English/Hindi/Marathi).
+      Return ONLY valid JSON in this exact shape — no markdown, no extra text:
       {
-        "transcript": "full text here",
+        "transcript": "full transcribed text",
         "Symptoms": [],
         "Duration": "",
         "Diagnosis": "",
         "Medications": [],
-        "DoctorAssist": ["Suggestions"]
+        "DoctorAssist": ["suggestions"]
       }
     `;
 
-    // 4. The AWAIT is correctly placed inside this async function
-    const result = await model.generateContent([prompt, audioPart]);
-    const aiData = JSON.parse(result.response.text());
+    const result = await generateWithFallback(AUDIO_MODELS, () => [prompt, audioPart]);
 
-    // 5. Logic to determine Patient and Doctor IDs
+    let aiData;
+    try {
+      const raw = result.response.text().replace(/```json|```/g, '').trim();
+      aiData = JSON.parse(raw);
+    } catch {
+      return res.status(500).json({ error: 'AI returned invalid JSON. Please try again.' });
+    }
+
     const senderRole = req.user.role;
     const senderId = req.user._id;
-    
-    // If doctor records, patientId comes from body. If patient records, it's their own ID.
     const targetPatientId = senderRole === 'patient' ? senderId : req.body.patientId;
     const targetDoctorId = senderRole === 'doctor' ? senderId : req.user.assignedDoctor;
 
-    const newVisit = await Visit.create({
+    const visitData = {
       patientId: targetPatientId,
-      doctorId: targetDoctorId,
       rawTranscript: aiData.transcript,
       structuredData: {
-        Symptoms: aiData.Symptoms,
-        Duration: aiData.Duration,
-        Diagnosis: aiData.Diagnosis,
-        Medications: aiData.Medications
+        Symptoms: aiData.Symptoms || [],
+        Duration: aiData.Duration || '',
+        Diagnosis: aiData.Diagnosis || '',
+        Medications: aiData.Medications || []
       },
-      doctorAssistFlags: aiData.DoctorAssist
-    });
+      doctorAssistFlags: aiData.DoctorAssist || []
+    };
+    if (targetDoctorId) visitData.doctorId = targetDoctorId;
 
-    console.log("✅ Visit saved to MongoDB for Patient:", targetPatientId);
+    const newVisit = await Visit.create(visitData);
 
-    // 6. Generate RAG Embeddings in background
     if (ragService.generateAndSaveEmbedding) {
       ragService.generateAndSaveEmbedding(newVisit._id, aiData.transcript, aiData);
     }
@@ -75,7 +96,12 @@ exports.processAudio = async (req, res) => {
     res.status(200).json(newVisit);
 
   } catch (error) {
-    console.error("❌ Audio Controller Error:", error);
-    res.status(500).json({ error: "Processing failed", details: error.message });
+    console.error('❌ Audio Controller Error:', error);
+    if (error.status === 429) {
+      const delay = getRetryDelay(error);
+      const wait = delay ? `Please wait ${Math.ceil(delay / 1000)}s and try again.` : 'Please wait a few minutes and try again.';
+      return res.status(429).json({ error: `AI quota exceeded across all models. ${wait}` });
+    }
+    res.status(500).json({ error: 'Processing failed', details: error.message });
   }
 };

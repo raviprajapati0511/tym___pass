@@ -5,22 +5,36 @@ const cors = require('cors');
 const apiRoutes = require('./routes/apiRoutes');
 
 const app = express();
-const PORT = process.env.PORT || 5005;
 
-// 1. CORS MUST BE FIRST
 app.use(cors({
-  origin: "http://localhost:5173", // Your frontend URL
+  origin: "http://localhost:5173",
   credentials: true,
-  allowedHeaders: ["Content-Type", "Authorization"] // 👈 VERY IMPORTANT: Add this!
+  methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"]
 }));
 
-app.use(express.json()); 
+// 2. MANUALLY handle preflight (The "Safety Net")
+app.use((req, res, next) => {
+  res.header("Access-Control-Allow-Origin", "http://localhost:5173");
+  res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+  res.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(200); // Send OK for preflight without running logic
+  }
+  next();
+});
+// REMOVED: app.options('*', cors()); <--- This was the crash culprit.
 
-// 2. ROUTES MUST BE SECOND
+app.use(express.json());
+
+// 2. Routes
 app.use('/api', apiRoutes);
 
+const PORT = process.env.PORT || 8080;
 mongoose.connect(process.env.MONGO_URI)
-  .then(() => console.log('✅ Connected to MongoDB'))
-  .catch((err) => console.error('❌ MongoDB error:', err));
-
-app.listen(PORT, () => console.log(`🚀 Server running on http://localhost:${PORT}`));
+  .then(() => {
+    console.log("✅ Connected to MongoDB");
+    app.listen(PORT, () => console.log(`🚀 Server running on http://localhost:${PORT}`));
+  })
+  .catch(err => console.error("❌ MongoDB Connection Error:", err));

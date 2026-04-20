@@ -4,25 +4,22 @@ import DoctorDashboard from './pages/DoctorDashboard';
 import PatientPortal from './pages/PatientPortal';
 import Register from './pages/Register';
 
-function App() {
+const ProtectedRoute = ({ role, element }) => {
   const user = JSON.parse(localStorage.getItem('userInfo'));
+  if (!user?.token) return <Navigate to="/login" replace />;
+  if (user.role !== role) return <Navigate to="/login" replace />;
+  return element;
+};
 
+function App() {
   return (
     <BrowserRouter>
       <Routes>
         <Route path="/login" element={<Login />} />
         <Route path="/register" element={<Register />} />
-        <Route 
-          path="/doctor-dashboard" 
-          element={user?.role === 'doctor' ? <DoctorDashboard /> : <Navigate to="/login" />} 
-        />
-        
-        <Route 
-          path="/patient-portal" 
-          element={user?.role === 'patient' ? <PatientPortal /> : <Navigate to="/login" />} 
-        />
-
-        <Route path="/" element={<Navigate to="/login" />} />
+        <Route path="/doctor-dashboard" element={<ProtectedRoute role="doctor" element={<DoctorDashboard />} />} />
+        <Route path="/patient-portal" element={<ProtectedRoute role="patient" element={<PatientPortal />} />} />
+        <Route path="/" element={<Navigate to="/login" replace />} />
       </Routes>
     </BrowserRouter>
   );
